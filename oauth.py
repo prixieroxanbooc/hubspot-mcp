@@ -73,15 +73,29 @@ def _verify_state(state: str) -> dict[str, Any] | None:
         return None
 
 
+def _origin(request: Request) -> str:
+    """Resolve the externally-visible origin of this request.
+
+    Cloud Run terminates TLS at the load balancer and forwards plain HTTP
+    to the container, so ``request.url.scheme`` is ``http`` even though
+    the original request was ``https``. The proxy injects the original
+    scheme/host via ``X-Forwarded-Proto`` / ``X-Forwarded-Host`` headers;
+    we honor those when present.
+    """
+    scheme = request.headers.get("x-forwarded-proto", request.url.scheme)
+    host = request.headers.get("x-forwarded-host", request.url.netloc)
+    return f"{scheme}://{host}"
+
+
 def _redirect_uri(request: Request) -> str:
     explicit = os.environ.get("OAUTH_REDIRECT_URI")
     if explicit:
         return explicit
-    return f"{request.url.scheme}://{request.url.netloc}/oauth/callback"
+    return f"{_origin(request)}/oauth/callback"
 
 
 def _service_origin(request: Request) -> str:
-    return f"{request.url.scheme}://{request.url.netloc}"
+    return _origin(request)
 
 
 async def index(request: Request) -> Response:
