@@ -256,34 +256,6 @@ async def update_deal(deal_id: str, properties: dict[str, Any]) -> dict[str, Any
     )
 
 
-# ---------- Tickets ----------
-
-@mcp.tool()
-async def search_tickets(
-    query: str = "",
-    limit: int = 20,
-    properties: list[str] | None = None,
-) -> dict[str, Any]:
-    """Search HubSpot tickets by free-text query."""
-    body: dict[str, Any] = {
-        "limit": max(1, min(limit, 100)),
-        "properties": properties
-        or ["subject", "content", "hs_pipeline_stage", "hs_ticket_priority"],
-    }
-    if query:
-        body["query"] = query
-    return await _request("POST", "/crm/v3/objects/tickets/search", json=body)
-
-
-@mcp.tool()
-async def create_ticket(properties: dict[str, Any]) -> dict[str, Any]:
-    """Create a support ticket. Common props: subject, content, hs_pipeline,
-    hs_pipeline_stage, hs_ticket_priority."""
-    return await _request(
-        "POST", "/crm/v3/objects/tickets", json={"properties": properties}
-    )
-
-
 # ---------- Associations ----------
 
 @mcp.tool()

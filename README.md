@@ -44,10 +44,16 @@ ChatGPT, etc.).
 - **Firestore (Native mode)** — per-portal refresh-token + API key hash.
 - **Dedicated runtime service account** — only this SA can read the secrets and Firestore.
 
-## Tools exposed (18)
+## Tools exposed (16)
 
-Contacts, companies, deals, tickets: `search_*`, `get_*`, `create_*`, `update_*`.
+Contacts, companies, deals: `search_*`, `get_*`, `create_*`, `update_*`.
 Plus `list_associations`, `create_note`, `list_owners`, `list_pipelines`.
+
+> Ticket tools are not exposed by default because the legacy ``tickets``
+> scope and the granular ``crm.objects.tickets.*`` scopes are not
+> available on every HubSpot tier (typically requires Service Hub). To
+> add them: re-introduce the tools in ``hubspot_tools.py`` and add the
+> appropriate ticket scope to ``oauth.py``'s ``SCOPES`` list.
 
 ---
 
@@ -96,7 +102,6 @@ Sa HubSpot UI:
      - `crm.objects.deals.read` / `.write`
      - `crm.objects.owners.read`
      - `crm.schemas.contacts.read`, `.companies.read`, `.deals.read`
-     - `crm.objects.tickets.read`, `crm.objects.tickets.write`
    - **Redirect URL** — pwedeng-pwede mong i-leave muna na placeholder
      (e.g. `http://localhost:8080/oauth/callback`). Babalikan natin pag may
      totoong Cloud Run URL ka na sa Step 9.
