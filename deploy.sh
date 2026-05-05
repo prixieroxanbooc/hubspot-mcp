@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
-# One-shot deploy: HubSpot MCP server to Google Cloud Run.
+# One-shot deploy: HubSpot multi-tenant OAuth MCP server to Cloud Run.
 #
-# Prerequisites (run these once before this script — see README):
-#   1. A GCP project with billing enabled.
-#   2. A HubSpot Private App access token stored in Secret Manager
-#      under the secret name HUBSPOT_ACCESS_TOKEN.
-#   3. The required APIs enabled: run, artifactregistry, cloudbuild,
-#      secretmanager, iam.
-#   4. gcloud authenticated and project configured.
+# Prerequisites (one-time, see README):
+#   1. GCP project with billing enabled.
+#   2. APIs enabled: run, artifactregistry, cloudbuild, secretmanager,
+#      iam, firestore.
+#   3. Three secrets in Secret Manager:
+#         HUBSPOT_CLIENT_ID
+#         HUBSPOT_CLIENT_SECRET
+#         OAUTH_STATE_SECRET   (random 32+ bytes)
+#   4. Firestore in Native mode in $REGION.
 #
 # Usage:
 #   ./deploy.sh
 #
-# Override defaults via env vars, e.g.:
-#   REGION=us-central1 SERVICE=hubspot-mcp ./deploy.sh
+# Override defaults via env vars:
+#   PROJECT_ID=my-proj REGION=asia-southeast1 ./deploy.sh
 #
 set -euo pipefail
 
@@ -21,8 +23,6 @@ PROJECT_ID="${PROJECT_ID:-$(gcloud config get-value project 2>/dev/null)}"
 REGION="${REGION:-asia-southeast1}"
 SERVICE="${SERVICE:-hubspot-mcp}"
 REPO="${REPO:-mcp-servers}"
-SECRET_NAME="${SECRET_NAME:-HUBSPOT_ACCESS_TOKEN}"
-ALLOW_UNAUTH="${ALLOW_UNAUTH:-false}"
 
 if [[ -z "${PROJECT_ID}" ]]; then
   echo "ERROR: PROJECT_ID not set and no default gcloud project configured." >&2
@@ -39,9 +39,7 @@ echo "  REGION     = ${REGION}"
 echo "  SERVICE    = ${SERVICE}"
 echo "  REPO       = ${REPO}"
 echo "  IMAGE      = ${IMAGE}"
-echo "  SECRET     = ${SECRET_NAME}"
 echo "  RUNTIME SA = ${RUNTIME_SA}"
-echo "  UNAUTH     = ${ALLOW_UNAUTH}"
 echo
 
 echo "== Ensuring Artifact Registry repo exists =="
@@ -66,12 +64,27 @@ else
   echo "  exists."
 fi
 
-echo "== Granting runtime SA access to the secret =="
-gcloud secrets add-iam-policy-binding "${SECRET_NAME}" \
+echo "== Granting runtime SA access to secrets =="
+for SECRET in HUBSPOT_CLIENT_ID HUBSPOT_CLIENT_SECRET OAUTH_STATE_SECRET; do
+  if ! gcloud secrets describe "${SECRET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    echo "  ERROR: secret '${SECRET}' does not exist in project ${PROJECT_ID}." >&2
+    echo "  Create it before re-running this script (see README)." >&2
+    exit 1
+  fi
+  gcloud secrets add-iam-policy-binding "${SECRET}" \
+    --member="serviceAccount:${RUNTIME_SA}" \
+    --role="roles/secretmanager.secretAccessor" \
+    --project="${PROJECT_ID}" \
+    --condition=None >/dev/null
+  echo "  ${SECRET} -> ${RUNTIME_SA}"
+done
+
+echo "== Granting runtime SA Firestore access =="
+gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
   --member="serviceAccount:${RUNTIME_SA}" \
-  --role="roles/secretmanager.secretAccessor" \
-  --project="${PROJECT_ID}" \
-  --condition=None >/dev/null
+  --role="roles/datastore.user" \
+  --condition=None \
+  --quiet >/dev/null
 
 echo "== Building image with Cloud Build =="
 gcloud builds submit \
@@ -79,28 +92,21 @@ gcloud builds submit \
   --project="${PROJECT_ID}"
 
 echo "== Deploying to Cloud Run =="
-DEPLOY_FLAGS=(
-  --image="${IMAGE}"
-  --region="${REGION}"
-  --platform=managed
-  --service-account="${RUNTIME_SA}"
-  --set-secrets="HUBSPOT_ACCESS_TOKEN=${SECRET_NAME}:latest"
-  --port=8080
-  --cpu=1
-  --memory=512Mi
-  --min-instances=0
-  --max-instances=5
-  --timeout=300
+gcloud run deploy "${SERVICE}" \
+  --image="${IMAGE}" \
+  --region="${REGION}" \
+  --platform=managed \
+  --service-account="${RUNTIME_SA}" \
+  --allow-unauthenticated \
+  --set-secrets="HUBSPOT_CLIENT_ID=HUBSPOT_CLIENT_ID:latest,HUBSPOT_CLIENT_SECRET=HUBSPOT_CLIENT_SECRET:latest,OAUTH_STATE_SECRET=OAUTH_STATE_SECRET:latest" \
+  --set-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT_ID}" \
+  --port=8080 \
+  --cpu=1 \
+  --memory=512Mi \
+  --min-instances=0 \
+  --max-instances=5 \
+  --timeout=300 \
   --project="${PROJECT_ID}"
-)
-
-if [[ "${ALLOW_UNAUTH}" == "true" ]]; then
-  DEPLOY_FLAGS+=(--allow-unauthenticated)
-else
-  DEPLOY_FLAGS+=(--no-allow-unauthenticated)
-fi
-
-gcloud run deploy "${SERVICE}" "${DEPLOY_FLAGS[@]}"
 
 URL="$(gcloud run services describe "${SERVICE}" \
   --region="${REGION}" --project="${PROJECT_ID}" \
@@ -108,10 +114,11 @@ URL="$(gcloud run services describe "${SERVICE}" \
 
 echo
 echo "== Deployed =="
-echo "  Service URL : ${URL}"
-echo "  MCP endpoint: ${URL}/mcp"
+echo "  Service URL    : ${URL}"
+echo "  Install page   : ${URL}/"
+echo "  Install OAuth  : ${URL}/oauth/install"
+echo "  OAuth callback : ${URL}/oauth/callback   <-- register this in HubSpot app"
+echo "  MCP endpoint   : ${URL}/mcp"
 echo
-if [[ "${ALLOW_UNAUTH}" != "true" ]]; then
-  echo "Auth required. To call from a client, add an Authorization header:"
-  echo "  Authorization: Bearer \$(gcloud auth print-identity-token)"
-fi
+echo "Next step: in your HubSpot Public App, add ${URL}/oauth/callback as an"
+echo "authorized redirect URL. Then visit ${URL}/oauth/install to install."

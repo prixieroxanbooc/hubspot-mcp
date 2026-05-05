@@ -10,7 +10,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY server.py .
+COPY server.py hubspot_tools.py oauth.py tokens.py ./
 
 ENV PORT=8080
 EXPOSE 8080

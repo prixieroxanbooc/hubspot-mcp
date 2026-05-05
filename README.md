@@ -1,63 +1,67 @@
-# HubSpot MCP on GCP Cloud Run
+# HubSpot MCP on GCP Cloud Run (Multi-tenant OAuth)
 
-A remote MCP (Model Context Protocol) server that wraps the HubSpot CRM API.
-It runs as a serverless container on **Google Cloud Run**, with the HubSpot
-private-app token kept in **Secret Manager**, and exposes the standard
-**Streamable HTTP** MCP endpoint at `/mcp` so any MCP-compatible client
-(Claude Desktop, Claude Code, ChatGPT, custom apps, etc.) can connect to it.
-
-## Tools exposed
-
-- Contacts: `search_contacts`, `get_contact`, `create_contact`, `update_contact`
-- Companies: `search_companies`, `get_company`, `create_company`, `update_company`
-- Deals: `search_deals`, `get_deal`, `create_deal`, `update_deal`
-- Tickets: `search_tickets`, `create_ticket`
-- Associations: `list_associations`
-- Notes: `create_note` (with contact / company / deal associations)
-- Read-only context: `list_owners`, `list_pipelines`
-
----
+A remote **Model Context Protocol (MCP)** server for the HubSpot CRM. It runs
+on **Google Cloud Run** and authenticates via HubSpot's standard **OAuth 2.0**
+flow, so any HubSpot account can install it independently and receive a
+server-issued API key for use with MCP clients (Claude Desktop, Claude Code,
+ChatGPT, etc.).
 
 ## Architecture
 
 ```
-   MCP client  ──HTTPS──▶  Cloud Run (hubspot-mcp)  ──HTTPS──▶  HubSpot REST API
-                                  │
-                                  └── reads HUBSPOT_ACCESS_TOKEN from Secret Manager
+   ┌── Browser ──► /oauth/install ──► HubSpot consent screen
+   │                                          │
+   │                                          ▼ redirect with ?code
+   │                                   /oauth/callback
+   │                                          │
+   │                                          ▼ exchange + persist
+   │                                   ┌─────────────────┐
+   │                                   │   Firestore     │
+   │                                   │ refresh_token,  │
+   │                                   │ api_key_hash    │
+   │                                   │ per portal      │
+   │                                   └─────────────────┘
+   │
+   └── MCP client ── Authorization: Bearer hsmcp_… ── /mcp ─►
+                                                       │
+                                                       ▼
+                                              auth middleware
+                                              looks up portal
+                                                       │
+                                                       ▼
+                                              FastMCP tools
+                                              ─► access_token
+                                                  (refreshed
+                                                   on demand)
+                                                       │
+                                                       ▼
+                                              HubSpot REST API
 ```
 
-- **Cloud Run** — scales to zero, pay-per-request.
-- **Artifact Registry** — stores the container image.
-- **Secret Manager** — holds the HubSpot Private App token.
-- **Dedicated runtime service account** — only this SA can read the secret.
+- **Cloud Run** — serverless container, scales to zero.
+- **Artifact Registry** — image storage.
+- **Secret Manager** — `HUBSPOT_CLIENT_ID`, `HUBSPOT_CLIENT_SECRET`, `OAUTH_STATE_SECRET`.
+- **Firestore (Native mode)** — per-portal refresh-token + API key hash.
+- **Dedicated runtime service account** — only this SA can read the secrets and Firestore.
+
+## Tools exposed (18)
+
+Contacts, companies, deals, tickets: `search_*`, `get_*`, `create_*`, `update_*`.
+Plus `list_associations`, `create_note`, `list_owners`, `list_pipelines`.
 
 ---
 
-## What you (the user) need to provide
+## End-to-end deployment
 
-Sasabihin ko sa iyo kung kelan kelangan ito. Para overview lang:
-
-1. **GCP project ID** with billing enabled.
-2. **HubSpot Private App access token** — gagawa ka ng Private App sa HubSpot
-   at icocopy mo ang access token.
-3. Access sa **Cloud Shell** (or local `gcloud`).
-
----
-
-## End-to-end deployment (run lahat ng ito sa Cloud Shell)
-
-> Palitan mo lang ang `YOUR_PROJECT_ID` at `YOUR_HUBSPOT_TOKEN` sa baba.
-> Lahat ng iba ay defaults na pwede mong baguhin sa env vars.
-
-### 1. Set project and region
+### 1. Set project + region
 
 ```bash
 export PROJECT_ID=YOUR_PROJECT_ID
-export REGION=asia-southeast1   # Singapore — pinakamalapit sa PH
+export REGION=asia-southeast1     # Singapore — pinakamalapit sa PH
 gcloud config set project "$PROJECT_ID"
 ```
 
-### 2. Enable required APIs
+### 2. Enable APIs
 
 ```bash
 gcloud services enable \
@@ -65,91 +69,141 @@ gcloud services enable \
   artifactregistry.googleapis.com \
   cloudbuild.googleapis.com \
   secretmanager.googleapis.com \
+  firestore.googleapis.com \
   iam.googleapis.com
 ```
 
-### 3. Create the HubSpot Private App (sa HubSpot UI)
-
-1. HubSpot → **Settings** (gear icon) → **Integrations → Private Apps** → **Create a private app**.
-2. **Scopes** tab — i-tick mo ang mga ito (CRM read + write):
-   - `crm.objects.contacts.read` / `.write`
-   - `crm.objects.companies.read` / `.write`
-   - `crm.objects.deals.read` / `.write`
-   - `crm.objects.tickets.read` / `.write`
-   - `crm.objects.owners.read`
-   - `crm.schemas.contacts.read`, `crm.schemas.companies.read`, `crm.schemas.deals.read`
-3. **Create app** → kopyahin ang **Access token**.
-
-### 4. Store the token in Secret Manager
+### 3. Create Firestore database (one-time, Native mode)
 
 ```bash
-# Palitan mo ng totoong token mo. Ang `printf` (without -n alt) below ay
-# sinisiguro na walang trailing newline sa secret.
-printf '%s' 'YOUR_HUBSPOT_TOKEN' | \
-  gcloud secrets create HUBSPOT_ACCESS_TOKEN \
-    --data-file=- \
-    --replication-policy=automatic
+gcloud firestore databases create \
+  --location="$REGION" \
+  --type=firestore-native
 ```
 
-> Para mag-update ng existing secret value:
+> Kung nag-error na "already exists", okay lang — meron na.
+
+### 4. Create the HubSpot **Public App**
+
+Sa HubSpot UI:
+
+1. Go to **Settings** ⚙️ → **Integrations → Apps** → **Create app**.
+2. **Auth** tab:
+   - **Scopes** — i-tick lahat ng kailangan:
+     - `oauth`
+     - `crm.objects.contacts.read` / `.write`
+     - `crm.objects.companies.read` / `.write`
+     - `crm.objects.deals.read` / `.write`
+     - `crm.objects.owners.read`
+     - `crm.schemas.contacts.read`, `.companies.read`, `.deals.read`
+     - `tickets`
+   - **Redirect URL** — pwedeng-pwede mong i-leave muna na placeholder
+     (e.g. `http://localhost:8080/oauth/callback`). Babalikan natin pag may
+     totoong Cloud Run URL ka na sa Step 9.
+3. Save → kunin mo ang **Client ID** at **Client secret** sa "Auth" tab.
+
+### 5. Store secrets in Secret Manager
+
+Palitan mo ng totoong values mo:
+
+```bash
+# HubSpot OAuth credentials
+printf '%s' 'YOUR_HUBSPOT_CLIENT_ID' | \
+  gcloud secrets create HUBSPOT_CLIENT_ID --data-file=- --replication-policy=automatic
+
+printf '%s' 'YOUR_HUBSPOT_CLIENT_SECRET' | \
+  gcloud secrets create HUBSPOT_CLIENT_SECRET --data-file=- --replication-policy=automatic
+
+# Random secret used to sign OAuth state (CSRF protection)
+openssl rand -base64 48 | \
+  gcloud secrets create OAUTH_STATE_SECRET --data-file=- --replication-policy=automatic
+```
+
+> Mag-update ng existing secret value:
 > ```bash
-> printf '%s' 'NEW_TOKEN' | gcloud secrets versions add HUBSPOT_ACCESS_TOKEN --data-file=-
+> printf '%s' 'NEW_VALUE' | gcloud secrets versions add HUBSPOT_CLIENT_ID --data-file=-
 > ```
 
-### 5. Get the source code into Cloud Shell
+### 6. Get the source into Cloud Shell
 
 ```bash
 git clone https://github.com/<your-org>/hubspot-mcp.git
 cd hubspot-mcp
 ```
 
-(O kaya, kung lokal mo gagawin: i-push mo muna ang repo sa GitHub, then clone.)
-
-### 6. Run the deploy script
+### 7. Run the deploy script
 
 ```bash
 REGION="$REGION" ./deploy.sh
 ```
 
-Ito ang gagawin nito automatically:
+Gagawa siya ng:
 
-- Gagawa ng Artifact Registry repo (`mcp-servers`) kung wala pa.
-- Gagawa ng dedicated runtime service account (`hubspot-mcp-sa`).
-- Bibigyan ng `secretmanager.secretAccessor` access ang SA na yan sa secret.
-- Bubuo ng container image gamit ang Cloud Build.
-- I-deploy sa Cloud Run, mounted ang secret bilang `HUBSPOT_ACCESS_TOKEN` env var.
+- Artifact Registry repo (`mcp-servers`)
+- Runtime service account (`hubspot-mcp-sa`)
+- IAM bindings: `secretmanager.secretAccessor` × 3 secrets, `datastore.user`
+- Container image build (Cloud Build)
+- Cloud Run service (`hubspot-mcp`) with secrets mounted as env vars
+- `--allow-unauthenticated` (kailangan para mag-redirect HubSpot sa `/oauth/callback`).
+  Wala itong open MCP — `/mcp` is gated by per-portal API key.
 
-Sa dulo ipi-print ang **Service URL**. Ang MCP endpoint mo ay:
+Sa dulo ipi-print ang **Service URL**, e.g.:
+```
+https://hubspot-mcp-abc123-as.a.run.app
+```
+
+### 8. Register the OAuth callback URL sa HubSpot
+
+Bumalik ka sa HubSpot Public App (Step 4) → **Auth** tab → **Redirect URL** →
+ilagay ang:
 
 ```
-https://hubspot-mcp-xxxxxxxx-as.a.run.app/mcp
+https://hubspot-mcp-abc123-as.a.run.app/oauth/callback
 ```
 
-### 7. Smoke-test the deployment
+Save.
 
-By default, naka-`--no-allow-unauthenticated` ang service (private). I-test mo gamit ang identity token mo:
+### 9. Install the app on your HubSpot account
+
+Buksan sa browser:
+
+```
+https://hubspot-mcp-abc123-as.a.run.app/oauth/install
+```
+
+→ HubSpot consent screen → click **Choose Account** → **Connect app**.
+
+Babalik sa `/oauth/callback` at magpapakita ng:
+
+- ✅ Installed
+- HubSpot **Portal ID**
+- **API key** (starts with `hsmcp_…`) — **kopyahin mo agad**, isang beses lang ito ipi-print.
+- Ready-to-paste MCP client config
+
+> **Re-install** ng same portal generates a new API key and **invalidates the old one**.
+
+### 10. Smoke-test
 
 ```bash
-URL="https://hubspot-mcp-xxxxxxxx-as.a.run.app"
-AUTH="Bearer $(gcloud auth print-identity-token)" \
-  URL="$URL" ./test_local.sh
+URL="https://hubspot-mcp-abc123-as.a.run.app"
+API_KEY="hsmcp_paste_yours_here"
+URL="$URL" API_KEY="$API_KEY" ./test_local.sh
 ```
 
-Dapat makakita ka ng:
-- `initialize` response with server info
-- `tools/list` response na may listahan ng HubSpot tools
+Dapat:
+- `/healthz` → `{"ok": true}`
+- `initialize` → server info (name `hubspot`)
+- `tools/list` → 18 HubSpot tools
 
 ---
 
 ## Connecting an MCP client
 
-### Claude Desktop / Claude Code (remote MCP via mcp-remote)
+### Claude Desktop / Claude Code
 
-Cloud Run requires an `Authorization: Bearer <id-token>` header. Use
-`mcp-remote` (npx) bilang adapter:
+Use the JSON config printed sa install success page, or paste manually:
 
-```jsonc
-// ~/.config/claude-desktop/claude_desktop_config.json (or Claude Code MCP config)
+```json
 {
   "mcpServers": {
     "hubspot": {
@@ -157,33 +211,42 @@ Cloud Run requires an `Authorization: Bearer <id-token>` header. Use
       "args": [
         "-y",
         "mcp-remote@latest",
-        "https://hubspot-mcp-xxxxxxxx-as.a.run.app/mcp",
+        "https://hubspot-mcp-abc123-as.a.run.app/mcp",
         "--header",
-        "Authorization: Bearer ${GCP_ID_TOKEN}"
-      ],
-      "env": {
-        "GCP_ID_TOKEN": "paste-your-current-id-token-here"
-      }
+        "Authorization: Bearer hsmcp_xxxxxxxxxxxxxxxxxxxx"
+      ]
     }
   }
 }
 ```
 
-> ID tokens expire after 1 hour. For long-lived setups, consider:
-> - Allowing unauthenticated access (`ALLOW_UNAUTH=true ./deploy.sh`) and
->   enforcing auth via your own bearer token check inside the server, OR
-> - Putting the service behind an Identity-Aware Proxy / API Gateway.
+> Walang ID-token expiry hassle (unlike a private Cloud Run setup) — ang
+> `hsmcp_…` API key ay long-lived hangga't di mo i-revoke (re-install para
+> mag-rotate).
 
-### Calling raw with curl
+### Native HTTP MCP client
 
 ```bash
-curl -sS -X POST "https://hubspot-mcp-xxxxxxxx-as.a.run.app/mcp" \
+curl -sS -X POST "https://hubspot-mcp-abc123-as.a.run.app/mcp" \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
   -H 'MCP-Protocol-Version: 2025-06-18' \
-  -H "Authorization: Bearer $(gcloud auth print-identity-token)" \
+  -H 'Authorization: Bearer hsmcp_xxxxxxxx' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
+
+---
+
+## Multi-tenant: multiple HubSpot accounts
+
+Each HubSpot account na bibisita sa `/oauth/install`:
+- Authorizes once
+- Gets its own portal record sa Firestore
+- Gets its own API key
+
+Walang shared state across portals — the server resolves which HubSpot
+account a request belongs to **purely** from the API key in the
+`Authorization` header.
 
 ---
 
@@ -192,40 +255,66 @@ curl -sS -X POST "https://hubspot-mcp-xxxxxxxx-as.a.run.app/mcp" \
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-export HUBSPOT_ACCESS_TOKEN=...   # your private app token
+
+# Use Application Default Credentials (Firestore needs this)
+gcloud auth application-default login
+
+export GOOGLE_CLOUD_PROJECT="$PROJECT_ID"
+export HUBSPOT_CLIENT_ID=...
+export HUBSPOT_CLIENT_SECRET=...
+export OAUTH_STATE_SECRET="$(openssl rand -base64 48)"
+export OAUTH_REDIRECT_URI="http://localhost:8080/oauth/callback"   # for HubSpot to allow it
+
 python server.py
-# in another terminal:
-./test_local.sh
 ```
+
+Then visit http://localhost:8080/oauth/install (kailangan na-register ang
+`http://localhost:8080/oauth/callback` sa HubSpot Public App's redirect
+URLs).
 
 ---
 
 ## Updating the server
 
-Edit `server.py` (e.g. add a new tool), then re-run:
-
-```bash
-./deploy.sh
-```
-
-Cloud Build rebuilds the image and Cloud Run rolls out the new revision with
-zero downtime.
+Edit code → `./deploy.sh` ulit. Cloud Build rebuilds the image, Cloud Run
+rolls out a new revision with zero downtime. Existing API keys at refresh
+tokens sa Firestore — preserved.
 
 ---
 
 ## Cost notes
 
-Cloud Run with `--min-instances=0` charges **only while requests are being
-handled**. For a low-traffic internal MCP, expect a few cents to a few dollars
-per month. The container is small (~80 MB) and starts in <2s.
+- Cloud Run: scales to zero. Mga ilang centavos ~ piso lang per month sa
+  low-traffic internal MCP.
+- Firestore: free tier (50k reads/day, 20k writes/day) more than enough.
+- Cloud Build: 120 free build-mins/day.
+
+---
+
+## Security notes
+
+- Refresh tokens are stored sa Firestore na automatic encrypted-at-rest sa
+  GCP-managed keys. For a stronger posture, layer **Cloud KMS** envelope
+  encryption around them (TODO sa `tokens.py`).
+- API keys are stored as SHA-256 hashes only — leak ng Firestore record ay
+  hindi nagbibigay ng usable key.
+- `OAUTH_STATE_SECRET` is HMAC-signed timestamp+nonce for CSRF on the
+  callback. State expires after 10 minutes.
+- Service is `--allow-unauthenticated` to let HubSpot's redirect reach
+  `/oauth/callback`. The `/mcp` endpoint is gated at the application layer
+  by Bearer API key.
+- For higher-volume / abuse-prone deployments, add **Cloud Armor** rate
+  limits in front of Cloud Run.
 
 ---
 
 ## Troubleshooting
 
-| Symptom | Likely cause |
+| Symptom | Cause |
 |---|---|
-| `403` on `/mcp` | Service is private — add `Authorization: Bearer <id-token>` header. |
-| `RuntimeError: HUBSPOT_ACCESS_TOKEN is not set` | Secret not mounted — check `--set-secrets` flag and SA IAM binding. |
-| HubSpot returns `401` | Token expired/rotated, or scope missing. Re-issue Private App token and `gcloud secrets versions add` a new version, then redeploy (or wait for next cold start). |
-| HubSpot returns `403 MISSING_SCOPES` | Add the missing scope sa Private App, regenerate, update secret. |
+| `401 missing_authorization` | MCP client missing `Authorization: Bearer ...` |
+| `401 invalid_api_key` | API key revoked (someone re-installed for that portal) — re-install at `/oauth/install` |
+| `Invalid or expired state` on callback | `OAUTH_STATE_SECRET` rotated mid-flow, or >10 min between install click & callback |
+| `Token exchange failed: 400 redirect_uri mismatch` | Redirect URL sa HubSpot Public App ≠ `https://<service>/oauth/callback` |
+| HubSpot returns `403 MISSING_SCOPES` | Add scope sa Public App, save, re-install (the existing refresh_token doesn't gain new scopes) |
+| Server boot error: "OAUTH_STATE_SECRET" / "HUBSPOT_CLIENT_ID" | Secret not mounted — confirm `--set-secrets` flag and SA IAM bindings |
