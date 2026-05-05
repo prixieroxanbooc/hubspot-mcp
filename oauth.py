@@ -31,7 +31,8 @@ SCOPES = [
     "crm.schemas.contacts.read",
     "crm.schemas.companies.read",
     "crm.schemas.deals.read",
-    "tickets",
+    "crm.objects.tickets.read",
+    "crm.objects.tickets.write",
 ]
 
 STATE_TTL_SECONDS = 600

@@ -96,7 +96,7 @@ Sa HubSpot UI:
      - `crm.objects.deals.read` / `.write`
      - `crm.objects.owners.read`
      - `crm.schemas.contacts.read`, `.companies.read`, `.deals.read`
-     - `tickets`
+     - `crm.objects.tickets.read`, `crm.objects.tickets.write`
    - **Redirect URL** — pwedeng-pwede mong i-leave muna na placeholder
      (e.g. `http://localhost:8080/oauth/callback`). Babalikan natin pag may
      totoong Cloud Run URL ka na sa Step 9.
