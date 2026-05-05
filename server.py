@@ -83,7 +83,16 @@ def build_app():
 
 def main() -> None:
     port = int(os.environ.get("PORT", "8080"))
-    uvicorn.run(build_app(), host="0.0.0.0", port=port)
+    uvicorn.run(
+        build_app(),
+        host="0.0.0.0",
+        port=port,
+        # Cloud Run terminates TLS upstream and forwards plain HTTP. Trust
+        # the X-Forwarded-Proto / X-Forwarded-For headers it injects so
+        # request.url.scheme reports "https" instead of "http".
+        proxy_headers=True,
+        forwarded_allow_ips="*",
+    )
 
 
 if __name__ == "__main__":
